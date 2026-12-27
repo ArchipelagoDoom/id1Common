@@ -10,6 +10,7 @@
 import logging
 import orjson
 import typing
+import zipfile
 from collections.abc import Iterable
 from copy import deepcopy
 from pkgutil import get_data
@@ -17,6 +18,7 @@ from pkgutil import get_data
 from BaseClasses import Entrance, Item, ItemClassification, Location, LocationProgressType, MultiWorld, Region
 from Options import OptionError
 from worlds.AutoWorld import AutoWorldRegister, World
+from worlds.Files import APPlayerContainer
 
 from .options import Episode, id1CommonOptions
 
@@ -157,6 +159,30 @@ class AutoLoadJsonData(AutoWorldRegister):
             dct["item_pool_ratio"] = {(int(idx) - 1): ItemPoolRatio(*data)
                                          for (idx, data) in json_data.get("item_pool_ratio", {}).items()}
         return super().__new__(cls, name, bases, dct)
+
+
+class id1CommonContainer(APPlayerContainer):
+    compression_method = zipfile.ZIP_DEFLATED
+    patch_file_ending = ".apdoom"
+
+    meta_data: dict[str, typing.Any]
+    file_data: dict[str, str | bytes]  # filename: data
+
+    def __init__(self, path: str | None = None, player_name: str = "", meta: dict[str, typing.Any] = {},
+                 files: dict[str, str | bytes] = {}):
+        super().__init__(path + self.patch_file_ending, 1, player_name)
+        self.meta_data = meta
+        self.file_data = files
+
+    def get_manifest(self) -> dict[str, typing.Any]:
+        manifest = super().get_manifest()
+        manifest.update(self.meta_data)
+        return manifest
+
+    def write_contents(self, opened_zipfile: zipfile.ZipFile) -> None:
+        for filename, data in self.file_data.items():
+            opened_zipfile.writestr(filename, data)
+        super().write_contents(opened_zipfile)
 
 
 class id1CommonWorld(World, metaclass=AutoLoadJsonData):  # noqa: N801
@@ -590,3 +616,40 @@ class id1CommonWorld(World, metaclass=AutoLoadJsonData):  # noqa: N801
 
             spoiler_handle.write('\nGoal levels for "Complete Random Levels":\n')
             [spoiler_handle.write(f"- {level.removesuffix(' - Complete')}\n") for level in levels]
+
+    def generate_output(self, output_directory: str):
+        if self.multiworld.players != 1:
+            return
+
+        def obfuscate(data: bytes) -> typing.Iterator[int]:
+            # This is not intended to be a perfectly secure encryption algorithm. I mean, it's just basic XOR.
+            # This is merely intended to keep location data not easily accessible to prying eyes.
+            state = list(self.random.randbytes(4))
+            byte_data = b"DOOM" + data  # Use the known plaintext to fetch the starting state on the client end
+
+            for idx, val in enumerate(byte_data):
+                yield val ^ state[idx & 3]
+                state[idx & 3] = (state[idx & 3] + val) & 0xFF
+
+        import os.path
+        seed_path = os.path.join(output_directory, self.multiworld.get_out_file_name_base(self.player))
+
+        # Start inventory is treated as location -2 in our table, repeated as many times as necessary.
+        location_table = [(-2, item.flags, item.code)
+                          for item in self.multiworld.precollected_items[self.player]]
+        location_table += [(location.address, location.item.flags, location.item.code)
+                           for location in self.multiworld.get_locations(self.player)
+                           if location.address is not None and location.item is not None]
+
+        seed_file = id1CommonContainer(path=seed_path,
+                                       player_name=self.multiworld.get_player_name(self.player),
+                                       meta={
+                                           "game": self.game,
+                                           "seed_name": self.multiworld.seed_name,
+                                           "is_race": self.multiworld.is_race,
+                                       },
+                                       files={
+                                           "slot_data.json": orjson.dumps(self.fill_slot_data()),
+                                           "locations.dat": bytes(obfuscate(orjson.dumps(location_table))),
+                                       })
+        seed_file.write()
